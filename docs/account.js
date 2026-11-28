@@ -38,19 +38,35 @@ async function initAccount(){
     if(error)$('accountInfo').textContent='Не удалось выйти. Попробуй ещё раз.';
   };
 }
-async function saveCloudFilm(f){
+async function saveCloudFilm(f,{existing=false}={}){
   const owner=accountUser.id;
-  const bucket=accountClient.storage.from('kinopolka');
-  const path=owner+'/'+f.id;
+  const table=accountClient.from('kinopolka_films');
+  if(existing){
+    const {data,error}=await table.update({title:f.title,seen:f.seen,pending:f.pending})
+      .eq('owner_id',owner).eq('id',f.id).select('id').maybeSingle();
+    if(error)throw error;
+    if(!data)throw new Error('Film no longer exists');
+    return;
+  }
   if(f.file&&!f.uploaded){
-    const {error}=await bucket.upload(path,f.file,{contentType:f.file.type});
+    const {error}=await accountClient.storage.from('kinopolka')
+      .upload(owner+'/'+f.id,f.file,{contentType:f.file.type});
     if(error)throw error;
     f.uploaded=true;
   }
-  const {error}=await accountClient.from('kinopolka_films').upsert({
+  const {error}=await table.upsert({
     id:f.id,owner_id:owner,title:f.title,recognized_text:f.text||'',seen:f.seen,
     pending:f.pending,created:f.created,example_image:f.img||null
   });
+  if(error)throw error;
+}
+async function deleteCloudFilm(f){
+  const owner=accountUser.id;
+  if(!f.img){
+    const {error}=await accountClient.storage.from('kinopolka').remove([owner+'/'+f.id]);
+    if(error)throw error;
+  }
+  const {error}=await accountClient.from('kinopolka_films').delete().eq('owner_id',owner).eq('id',f.id);
   if(error)throw error;
 }
 async function loadCloudFilms(){

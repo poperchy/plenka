@@ -1,29 +1,42 @@
 const $ = id => document.getElementById(id);
-const examples = [
-  {title:'Интерстеллар',img:'img/space.jpg',meta:'2014 · Фантастика'},
-  {title:'Дюна: Часть вторая',img:'img/dune.jpg',meta:'2024 · Фантастика'},
-  {title:'Матрица',img:'img/matrix.jpg',meta:'1999 · Фантастика'}
-];
 let films=[], filter='Все', editing=null, busy=false;
 const urls=new Map();
+const detail=$('detail');
+const deleteButton=$('deleteFilm');
+const filmActions=[detail.querySelector('.x'),$('save'),deleteButton].filter(Boolean);
 const database=new Promise((resolve,reject)=>{
   const req=indexedDB.open('kinopolka',1);
   req.onupgradeneeded=()=>req.result.createObjectStore('films',{keyPath:'id'});
   req.onsuccess=()=>resolve(req.result);
   req.onerror=()=>reject(req.error);
 });
-async function persist(film){
-  if(accountUser)return saveCloudFilm(film);
+async function writeLocalFilms(write){
   const db=await database;
   await new Promise((resolve,reject)=>{
     const tx=db.transaction('films','readwrite');
-    tx.objectStore('films').put(film);
-    tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+    tx.oncomplete=resolve;
+    tx.onabort=()=>reject(tx.error);
+    write(tx.objectStore('films'));
+  });
+}
+async function persist(film,{existing=false}={}){
+  if(accountUser)return saveCloudFilm(film,{existing});
+  return writeLocalFilms(store=>{
+    if(!existing){
+      store.put(film);
+      return;
+    }
+    const lookup=store.getKey(film.id);
+    lookup.onsuccess=()=>{
+      if(lookup.result===undefined)store.transaction.abort();
+      else store.put(film);
+    };
   });
 }
 function picture(f){
   if(f.cloudImage)return f.cloudImage;
   if(f.img)return f.img;
+  if(!f.file)return '';
   if(!urls.has(f.id))urls.set(f.id,URL.createObjectURL(f.file));
   return urls.get(f.id);
 }
@@ -43,30 +56,75 @@ function render(){
   }
   const grid=$('cards');grid.replaceChildren();
   const q=$('search').value.trim().toLocaleLowerCase();
-  const demo=!films.length&&!q&&filter==='Все';
-  const list=demo?examples:films.filter(f=>matches(f,filter)&&(f.title||'Без названия').toLocaleLowerCase().includes(q));
+  const list=films.filter(f=>matches(f,filter)&&(f.title||'Без названия').toLocaleLowerCase().includes(q));
   for(const f of list){
     const b=node('button','card'), top=node('div','thumb'),im=node('img','');
-    im.src=picture(f);im.alt='';top.append(im,node('span','badge',demo?'ПРИМЕР':f.seen?'ПОСМОТРЕЛ':f.pending?'ПРОВЕРИТЬ':'В СПИСКЕ'));
+    const src=picture(f);
+    if(src)im.src=src;
+    im.alt='';top.append(im,node('span','badge',f.seen?'ПОСМОТРЕЛ':f.pending?'ПРОВЕРИТЬ':'В СПИСКЕ'));
     const body=node('div','cardbody');body.append(node('strong','',f.title||'Без названия'),node('div','meta',f.meta||(f.pending?'Проверить название':f.seen?'Уже посмотрел':'Хочу посмотреть')));
     b.append(top,body);b.onclick=()=>openFilm(f);grid.append(b);
   }
-  if(!list.length)grid.append(node('p','empty',q?'По этому названию ничего нет.':'Здесь пока нет фильмов.'));
+  if(!list.length){
+    const message=q?'По этому названию ничего нет.':
+      films.length?'Здесь пока нет фильмов.':'Коллекция пуста. Загрузи скриншоты, чтобы добавить фильмы.';
+    grid.append(node('p','empty',message));
+  }
 }
 function openFilm(f){
-  editing=f;$('shot').src=picture(f);$('dialogTitle').textContent=f.id?'Карточка фильма':'Пример карточки';
+  editing=f;
+  const shot=$('shot'), src=picture(f);
+  shot.hidden=!src;
+  if(src)shot.src=src;
+  else shot.removeAttribute('src');
   $('titleField').value=f.title||'';$('seen').checked=!!f.seen;$('raw').textContent=f.text||'';
   $('recognized').hidden=!f.text;$('recognized').open=false;
-  $('note').textContent=f.id?(f.pending?'Проверь подсказку или введи название вручную.':''):f.meta;
-  $('save').textContent=f.id?'Сохранить':'Добавить в коллекцию';$('detail').showModal();
+  $('note').textContent=f.pending?'Проверь подсказку или введи название вручную.':'';
+  detail.showModal();
 }
+function setFilmActionsDisabled(disabled){
+  for(const button of filmActions)button.disabled=disabled;
+}
+detail.addEventListener('cancel',event=>{
+  if($('save').disabled)event.preventDefault();
+});
 $('save').onclick=async()=>{
   const title=$('titleField').value.trim();
   if(!title){$('titleField').focus();$('note').textContent='Введи название фильма.';return;}
-  const f={...editing,title,seen:$('seen').checked,pending:false,id:editing.id||crypto.randomUUID(),created:editing.created||Date.now()};
-  try{await persist(f);films=[f,...films.filter(item=>item.id!==f.id)].sort((a,b)=>b.created-a.created);render();$('detail').close();}
-  catch{$('note').textContent='Не удалось сохранить. Проверь подключение и свободное место.'}
+  const f={...editing,title,seen:$('seen').checked,pending:false};
+  setFilmActionsDisabled(true);
+  try{
+    await persist(f,{existing:true});
+    films=films.map(item=>item.id===f.id?f:item);
+    detail.close();
+    render();
+  }catch{
+    $('note').textContent='Не удалось сохранить. Обнови страницу и попробуй ещё раз.';
+  }finally{
+    setFilmActionsDisabled(false);
+  }
 };
+deleteButton?.addEventListener('click',async()=>{
+  if(!confirm('Удалить фильм из коллекции?'))return;
+  const film=editing;
+  setFilmActionsDisabled(true);
+  try{
+    if(accountUser)await deleteCloudFilm(film);
+    else await writeLocalFilms(store=>store.delete(film.id));
+    const url=urls.get(film.id);
+    if(url){
+      URL.revokeObjectURL(url);
+      urls.delete(film.id);
+    }
+    films=films.filter(item=>item.id!==film.id);
+    detail.close();
+    render();
+  }catch{
+    $('note').textContent='Не удалось удалить фильм. Попробуй ещё раз.';
+  }finally{
+    setFilmActionsDisabled(false);
+  }
+});
 function guess(text){
   const cue=text.match(/(?:название(?: фильма)?|фильм|movie|title)\s*[:—–-]\s*([^\n]{2,90})/iu);
   const quoted=text.match(/[«“"]([^»”"\n]{2,75})[»”"]/u);
